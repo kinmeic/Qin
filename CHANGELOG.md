@@ -2,7 +2,7 @@
 
 All notable changes to `qin` are documented here.
 
-## 0.6.10
+## 0.6.11
 
 - Keep Unix TUI turns, output, approvals, and interactive commands in a private tmux session that survives terminal disconnects. Run `qin tui` again to reconnect.
 - Offer to install a missing tmux through the host package manager after explicit confirmation, then start the TUI. Use `qin tui --local` for foreground operation.

@@ -182,7 +182,7 @@ jobs:
 
   macos:
     name: ${{ matrix.asset }}
-    runs-on: macos-14
+    runs-on: macos-15
     permissions:
       contents: read
       id-token: write
