@@ -1977,10 +1977,11 @@ fn runtime_context(source: &str, source_path: Option<&Path>) -> Result<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
+    let now = jiff::ZonedDateTime::now();
     let mut runtime = format!(
         "time: {}\ntimezone_offset: {}\nos: {}\narch: {}",
-        chrono::Local::now().to_rfc3339(),
-        chrono::Local::now().offset(),
+        now.strftime("%Y-%m-%dT%H:%M:%S%.f%:z"),
+        now.strftime("%:z"),
         std::env::consts::OS,
         std::env::consts::ARCH,
     );

@@ -704,7 +704,9 @@ impl MemorySession {
 }
 
 fn now_timestamp() -> String {
-    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 pub struct SessionLock {
@@ -1093,6 +1095,7 @@ impl StateStore {
             resolver.ensure_owner(&canonical_parent)?;
         }
         prepare_database_file(&path)?;
+        secure_database_before_open(&path, resolver.owner_uid())?;
         let connection = Connection::open_with_flags(
             &path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -2657,31 +2660,24 @@ impl StateStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for path in [
-                self.path.clone(),
-                PathBuf::from(format!("{}-wal", self.path.display())),
-                PathBuf::from(format!("{}-shm", self.path.display())),
-            ] {
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) => {
-                        if metadata.file_type().is_symlink() || !metadata.is_file() {
-                            bail!(
-                                "Refusing to change permissions on a non-regular database file: {}",
-                                path.display()
-                            );
-                        }
-                        if metadata.permissions().mode() & 0o777 != 0o600 {
-                            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-                        }
-                        if let Some(uid) = self.database_owner_uid {
-                            crate::config::set_owner(&path, uid)?;
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+
+            // Closing an additional descriptor for a live SQLite file can
+            // release this process's POSIX record locks on that file.
+            for path in sqlite_artifact_paths(&self.path) {
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(error) => {
                         return Err(error)
                             .with_context(|| format!("Unable to inspect {}", path.display()));
                     }
+                };
+                validate_sqlite_artifact(&path, &metadata)?;
+                if metadata.permissions().mode() & 0o777 != 0o600 {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                }
+                if let Some(uid) = self.database_owner_uid {
+                    crate::config::set_owner(&path, uid)?;
                 }
             }
         }
@@ -2705,6 +2701,67 @@ impl Drop for StateStore {
         }
         let _ = self.secure_database_files();
     }
+}
+
+#[cfg(unix)]
+fn sqlite_artifact_paths(database: &Path) -> impl Iterator<Item = PathBuf> {
+    ["", "-wal", "-shm", "-journal"].into_iter().map(|suffix| {
+        let mut path = database.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    })
+}
+
+#[cfg(unix)]
+fn validate_sqlite_artifact(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        bail!(
+            "Refusing a SQLite file that is not a regular, single-link file: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_database_before_open(database: &Path, owner_uid: Option<u32>) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+
+    for path in sqlite_artifact_paths(database) {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Unable to open SQLite file safely: {}", path.display())
+                });
+            }
+        };
+        let metadata = file.metadata()?;
+        validate_sqlite_artifact(&path, &metadata)?;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        if let Some(uid) = owner_uid
+            && metadata.uid() != uid
+        {
+            fchown(&file, Some(uid), None).with_context(|| {
+                format!("Unable to set SQLite file ownership: {}", path.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_database_before_open(_database: &Path, _owner_uid: Option<u32>) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2968,6 +3025,34 @@ mod tests {
     }
     use super::*;
     use crate::config::ConfigPathResolver;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_linked_database_sidecars_before_sqlite_opens_them() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolver =
+            ConfigPathResolver::new(Some(dir.path().join("config.toml")), false).unwrap();
+        let mut config = Config::default();
+        config.storage.enabled = true;
+        config.storage.database = "test.db".into();
+        let target = dir.path().join("outside-database");
+        fs::write(&target, b"keep this data").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let wal = dir.path().join("test.db-wal");
+        symlink(&target, &wal).unwrap();
+        assert!(StateStore::open(&config, &resolver).is_err());
+        fs::remove_file(&wal).unwrap();
+        let journal = dir.path().join("test.db-journal");
+        fs::hard_link(&target, &journal).unwrap();
+        assert!(StateStore::open(&config, &resolver).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep this data");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
 
     fn store() -> (tempfile::TempDir, StateStore) {
         let dir = tempfile::tempdir().unwrap();

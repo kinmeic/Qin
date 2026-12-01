@@ -62,8 +62,12 @@ pub enum Command {
         path: PathBuf,
     },
 
-    /// Start the interactive terminal chat interface
-    Tui,
+    /// Start or reconnect to the interactive terminal chat
+    Tui {
+        /// Run directly in this terminal without a reconnectable session
+        #[arg(long)]
+        local: bool,
+    },
 
     /// Replay a JSONL fixture through the real tool and persistence pipeline
     Replay {

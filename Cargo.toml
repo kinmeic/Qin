@@ -1,8 +1,8 @@
 [package]
 name = "qin"
-version = "0.6.9"
+version = "0.6.10"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Use natural language to operate Linux, macOS, and OpenWrt without memorizing commands or flags"
 license = "Apache-2.0"
 repository = "https://github.com/kinmeic/Qin"
@@ -12,7 +12,6 @@ categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossterm = "0.29.0"
 clap = { version = "4.5", features = ["derive"] }
 directories = "6"
@@ -21,12 +20,13 @@ futures-util = "0.3"
 fs2 = "0.4"
 half = { version = "2", features = ["serde"] }
 hex = "0.4"
+jiff = "1.0.3"
 libc = "0.2"
 minisign-verify = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 redis = { version = "1.2.2", default-features = false, features = ["tls-rustls"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1"
 serde_json = "1"
@@ -39,11 +39,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 unicode-width = "0.2.0"
-
-[dev-dependencies]
-ed25519-dalek = "2"
-blake2 = "0.10"
-base64 = "0.22"
 
 [profile.release]
 codegen-units = 1

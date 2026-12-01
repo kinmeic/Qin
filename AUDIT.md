@@ -1,6 +1,13 @@
 # Code audit
 
-Latest follow-up: [2026-10-07 audit and fixes](docs/code-audit-2026-10-07.md), covering changes from v0.5.0 through v0.6.2 and the v0.6.3 corrections. Earlier audit records are retained below.
+## December 2026 release review
+
+- Audited the v0.6.10 lockfile using RustSec advisory database commit [de4a3c7](https://github.com/RustSec/advisory-db/commit/de4a3c7e9234de943aab02d2def9a317873c6dc4). The refreshed lockfile cleared six vulnerability advisories, an unsoundness warning in rustix, and an unmaintained-dependency warning for chrono. SQLite is bundled and was upgraded with rusqlite. The QUIC crates appeared in the lockfile, while Qin's current build leaves HTTP/3 disabled. The affected curve implementation was used by test signing only. Replacing it with a fixed signed fixture preserves the updater's signature verification tests.
+- Reviewed tmux start and reconnect, package installation and elevation, SQLite database and journal paths, external HTTP and tool boundaries, and the release and signature workflows. Installation requires a separate terminal answer and uses fixed package-manager arguments. Privileged executable resolution checks ownership and directory permissions. Before SQLite opens a database, Qin rejects linked and non-regular journal paths. Regression tests cover linked files and preservation of their targets.
+- tmux is an OS-managed dependency. The host distribution determines patch status, including security backports. [Ubuntu tmux security notice](https://ubuntu.com/security/notices/USN-8428-1).
+- Updated the pinned OpenWrt SDKs to 25.12.6 and verified their published SHA-256 entries. The router firmware has its own update lifecycle. [OpenWrt 25.12.6 announcement](https://lists.openwrt.org/pipermail/openwrt-announce/2026-October/000090.html).
+
+Previous follow-up: [2026-10-07 audit and fixes](docs/code-audit-2026-10-07.md), covering changes from v0.5.0 through v0.6.2 and the v0.6.3 corrections. Earlier audit records are retained below.
 
 This repository was audited for correctness, security, and performance in August 2026. The audit covered configuration loading and the interactive wizard, model and search HTTP clients, the agent loop, context compression, local tools and approval classification, privilege elevation, SQLite/Redis/tmpfs persistence, session locking, runtime host context, self-update, knowledge ingestion, embedding search, terminal output, installation, packaging, dependencies, and CI.
 

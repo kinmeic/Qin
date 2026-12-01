@@ -28,7 +28,7 @@ Shells are powerful, but their commands and flags are easy to forget. `qin` lets
 
 ### Build from source
 
-Rust 1.88 or later is required.
+Rust 1.89 or later is required.
 
 ```bash
 cargo build --release
@@ -53,16 +53,16 @@ OpenWrt devices vary by CPU architecture, libc, and ABI. Cross-compile for the e
 
 ### Prebuilt releases
 
-Tagged releases publish checksummed archives for Linux (`x86_64`, `arm64`), macOS (`x86_64`, Apple Silicon `arm64`), OpenWrt (`x86_64`, `aarch64_cortex-a53`), and Windows x64 (`qin-vVERSION-windows-x86_64.zip`). The Windows ZIP contains `qin.exe`, the README, license, security policy, and an example configuration. OpenWrt releases include native OpenWrt 25.12.5 `apk` v3 packages and legacy `.ipk` packages.
+Tagged releases publish checksummed archives for Linux (`x86_64`, `arm64`), macOS (`x86_64`, Apple Silicon `arm64`), OpenWrt (`x86_64`, `aarch64_cortex-a53`), and Windows x64 (`qin-vVERSION-windows-x86_64.zip`). The Windows ZIP contains `qin.exe`, the README, license, security policy, and an example configuration. OpenWrt releases include native OpenWrt 25.12.6 `apk` v3 packages and legacy `.ipk` packages.
 
 GitHub Actions also builds the Windows x64 ZIP on CI runs. Download `qin-windows-x86_64` from the run's **Artifacts** section; the artifact is retained for 30 days. To add the archive to the current latest release without creating a new release, manually run the `attach Windows x64 to latest release` workflow. It removes the previous Windows executable and refreshes the release checksums and signature as well.
 
-OpenWrt 25.12.5:
+OpenWrt 25.12.6:
 
 ```sh
-apk add --allow-untrusted ./qin-VERSION-r1_openwrt-25.12.5_aarch64_cortex-a53.apk
+apk add --allow-untrusted ./qin-VERSION-r1_openwrt-25.12.6_aarch64_cortex-a53.apk
 # or, on x86_64:
-apk add --allow-untrusted ./qin-VERSION-r1_openwrt-25.12.5_x86_64.apk
+apk add --allow-untrusted ./qin-VERSION-r1_openwrt-25.12.6_x86_64.apk
 ```
 
 OpenWrt 24.10 or earlier:
@@ -73,7 +73,7 @@ opkg install qin_VERSION-1_aarch64_cortex-a53.ipk
 opkg install qin_VERSION-1_x86_64.ipk
 ```
 
-The `apk` files are produced by the official OpenWrt 25.12.5 SDKs for `mvebu/cortexa53` and `x86/64`; the embedded package architectures are `aarch64_cortex-a53` and `x86_64`. After installing, copy or rename `/etc/qin/config.toml.example` to `/etc/qin/config.toml`, edit it, and run `qin config check`.
+The `apk` files are produced by the official OpenWrt 25.12.6 SDKs for `mvebu/cortexa53` and `x86/64`; the embedded package architectures are `aarch64_cortex-a53` and `x86_64`. After installing, copy or rename `/etc/qin/config.toml.example` to `/etc/qin/config.toml`, edit it, and run `qin config check`.
 
 ## Configuration
 
@@ -210,13 +210,17 @@ Start the chat-style terminal interface with:
 qin tui
 ```
 
+On Unix, `qin tui` starts or reattaches to a private tmux session on the machine running Qin. If `tmux` is missing, Qin offers to install it through Homebrew on macOS or a supported Linux system package manager. Enter `y` to install and open the TUI automatically. Linux may prompt for administrator authentication. Use the security-updated package supplied by the host distribution. `--yes` still requires a separate answer for installation. `--dry-run` skips installation. If SSH disconnects or you detach with Ctrl+B followed by D, the agent keeps running. Run `qin tui` again on the same host, under the same account, with the same configuration selection and `--dry-run` setting. The terminal displays the retained output and any approval or interactive command still waiting for input. A new connection detaches the previous client.
+
+The hosted TUI keeps the working directory, environment, and startup options from its first launch. Turn and command timeouts continue to run while detached. The live display and pending input are available for the lifetime of the tmux session. After the tmux service stops or the host reboots, Qin can load conversation history from its configured session store. Use `qin tui --local` to run directly in the current terminal. Windows uses the foreground TUI.
+
 Type a request and press Enter. The conversation, tool activity, and approval prompts stay in the TUI. Ordinary shell commands stream their output in the conversation; recognized interactive commands such as `sudo`, `ssh`, and terminal editors temporarily take control of the terminal. Set `interactive=true` for another shell command that must read from the terminal or run a full-screen interface. During terminal handoff, the child inherits terminal stdin, stdout, and stderr; its output appears directly, retains terminal control sequences, and is not captured or redacted by qin. The tool result records its exit status. TUI approval waits respect cancellation and the turn deadline. Streamed command output keeps its original row spacing, and Markdown tables in completed answers are aligned by terminal display width.
 
 The borderless input uses a `#313131` background, `#7D8185` placeholder, and `#C8D1D9` text. It starts with one editable row between blank top/bottom padding rows; Ctrl+J or Shift+Enter adds rows, and long messages wrap and scroll. A `> ` prompt occupies the first two columns, with input beginning in column three. Its two footer rows contain approval mode, model name, `CTX` (tokens / percentage of the context window used), `USAGE` (input + output tokens for the current turn), and status together on the first row, followed by shortcuts on the second. Long model names and statuses are shortened to fit. The title bar shows the running qin version, CPU utilization across all cores, available memory / total capacity, and used / total disk space for the filesystem containing the launch directory. Statistics are sampled in the background once per second on Linux/OpenWrt and macOS; unavailable readings show `--`. Available memory includes reclaimable cache, capacity uses decimal GB (MB below 1 GB), and CPU appears after the first sampling interval.
 
 Press Shift+Tab to cycle `always → on risk → auto → YOLO → always`. The initial mode follows `permissions.approval`; `--yes` starts in `auto`. `Always` asks even for read-only tools, `on risk` uses the configured risk rules, and `auto` approves ordinary operations while still asking for high-risk actions. `YOLO` skips all tool approval prompts, including high-risk actions, while tool restrictions, forbidden operations, and `--dry-run` still apply; sudo may still ask for a password at the terminal. Mode changes apply immediately to the active turn, last for this TUI session, and do not change the configuration file. Switching to YOLO automatically approves a pending tool request and subsequent tool requests in that turn. Token counts use provider-reported usage when available and show `~` when estimated.
 
-Use Ctrl+J (or Shift+Enter where supported) to add a line, Ctrl+C to cancel the active turn, `/new` to start a session, `/help` for shortcuts, or `/exit` to return to the shell. The command requires an interactive terminal. Temporary JSON/Redis session stores are locked for the lifetime of the CLI or TUI process to prevent stale concurrent writes on the same host. Redis session storage is intended for one qin host; it does not provide distributed locking.
+Use Ctrl+J (or Shift+Enter where supported) to add a line, Ctrl+C to cancel the active turn, `/new` to start a session, `/help` for shortcuts, or `/exit` to end the TUI and return to the shell when idle. The command requires an interactive terminal. Temporary JSON/Redis session stores are locked for the lifetime of the CLI or TUI process, including while the TUI is detached. Redis session storage is intended for one qin host; it does not provide distributed locking.
 
 ### Start a new session
 
@@ -322,6 +326,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets --all-features
 cargo build --release --locked
 python3 scripts/tui-smoke.py target/release/qin
+python3 scripts/tui-smoke.py target/release/qin --reconnect
 ```
 
 The detailed architecture, permission model, session database, vector search design, and low-write OpenWrt strategy are documented in [QIN_DESIGN.md](QIN_DESIGN.md).

@@ -65,7 +65,7 @@ jobs:
           subject-path: dist/*
 
   openwrt:
-    name: ${{ matrix.asset }} (OpenWrt 25.12.5 SDK)
+    name: ${{ matrix.asset }} (OpenWrt 25.12.6 SDK)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -80,14 +80,14 @@ jobs:
             rustflags: "-C target-cpu=x86-64"
             openwrt_arch: x86_64
             sdk_path: x86/64
-            sdk_file: openwrt-sdk-25.12.5-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-            sdk_sha256: 0c8df0151a1e88feb7c03d694d61f6a18d51872815b7c811d76e2b77504d5e9c
+            sdk_file: openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sdk_sha256: 1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc
           - asset: openwrt-aarch64_cortex-a53
             target: aarch64-unknown-linux-musl
             rustflags: "-C target-cpu=cortex-a53"
             openwrt_arch: aarch64_cortex-a53
             sdk_path: mvebu/cortexa53
-            sdk_file: openwrt-sdk-25.12.5-mvebu-cortexa53_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sdk_file: openwrt-sdk-25.12.6-mvebu-cortexa53_gcc-14.3.0_musl.Linux-x86_64.tar.zst
             sdk_sha256: 25b81b6871ed2b42db45248c4ccb8ce6fc0bd1a402df1dab1b54380a537ab556
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,14 +97,14 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Install SDK extraction dependency
         run: sudo apt-get update && sudo apt-get install --yes zstd
-      - name: Download and verify OpenWrt 25.12.5 SDK
+      - name: Download and verify OpenWrt 25.12.6 SDK
         env:
           SDK_PATH: ${{ matrix.sdk_path }}
           SDK_FILE: ${{ matrix.sdk_file }}
           SDK_SHA256: ${{ matrix.sdk_sha256 }}
         run: |
           curl --fail --location --retry 5 --output "$RUNNER_TEMP/openwrt-sdk.tar.zst" \
-            "https://downloads.openwrt.org/releases/25.12.5/targets/${SDK_PATH}/${SDK_FILE}"
+            "https://downloads.openwrt.org/releases/25.12.6/targets/${SDK_PATH}/${SDK_FILE}"
           echo "${SDK_SHA256}  $RUNNER_TEMP/openwrt-sdk.tar.zst" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/openwrt-sdk"
           tar --use-compress-program=unzstd \
@@ -147,7 +147,7 @@ jobs:
             "${{ matrix.openwrt_arch }}" \
             "$version" \
             dist
-      - name: Build native OpenWrt 25.12.5 apk package
+      - name: Build native OpenWrt 25.12.6 apk package
         env:
           OPENWRT_ARCH: ${{ matrix.openwrt_arch }}
           RUST_TARGET: ${{ matrix.target }}
@@ -163,7 +163,7 @@ jobs:
           make --directory "$OPENWRT_SDK" package/qin/compile V=s PKG_VERSION="$version"
           apk=$(find "$OPENWRT_SDK/bin/packages" -type f -name 'qin-*.apk' -print -quit)
           test -n "$apk" && test -s "$apk"
-          output="dist/qin-${version}-r1_openwrt-25.12.5_${OPENWRT_ARCH}.apk"
+          output="dist/qin-${version}-r1_openwrt-25.12.6_${OPENWRT_ARCH}.apk"
           cp "$apk" "$output"
           apk_tool=$(find "$OPENWRT_SDK/staging_dir/host/bin" -name apk -print -quit)
           test -n "$apk_tool" && test -x "$apk_tool"
@@ -319,7 +319,7 @@ jobs:
           {
             echo "Prebuilt qin ${version} executables for Linux, macOS, Windows x64, and OpenWrt. Windows x64 is distributed as a portable ZIP archive."
             echo
-            echo "OpenWrt assets include a portable archive, a legacy opkg-compatible .ipk package, and an OpenWrt 25.12.5 SDK-built apk v3 package. Linux and OpenWrt executables are statically linked with musl. Verify downloads with SHA256SUMS, which is minisign-signed (SHA256SUMS.minisig); every asset also carries a GitHub build-provenance attestation, and a CycloneDX SBOM is attached."
+            echo "OpenWrt assets include a portable archive, a legacy opkg-compatible .ipk package, and an OpenWrt 25.12.6 SDK-built apk v3 package. Linux and OpenWrt executables are statically linked with musl. Verify downloads with SHA256SUMS, which is minisign-signed (SHA256SUMS.minisig); every asset also carries a GitHub build-provenance attestation, and a CycloneDX SBOM is attached."
             echo
             awk -v version="$version" '
               $0 == "## " version { found=1; next }

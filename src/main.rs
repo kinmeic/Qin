@@ -13,6 +13,10 @@ mod state;
 mod system_stats;
 mod tools;
 mod tui;
+#[cfg(unix)]
+mod tui_install;
+#[cfg(unix)]
+mod tui_session;
 mod update;
 mod wizard;
 
@@ -105,10 +109,22 @@ async fn run() -> Result<()> {
         Command::Fromfile { path } => {
             execute_from_file(&path, &explicit_config, &events, assume_yes, dry_run).await?
         }
-        Command::Tui => {
+        Command::Tui { local } => {
             if cli.json {
                 bail!("qin tui cannot be combined with --json")
             }
+            #[cfg(unix)]
+            if !local {
+                return tui_session::attach(
+                    explicit_config,
+                    assume_yes,
+                    dry_run,
+                    cli.quiet,
+                    cli.verbose,
+                );
+            }
+            #[cfg(not(unix))]
+            let _ = local;
             tui::run(explicit_config, assume_yes, dry_run, cli.quiet, cli.verbose).await?;
         }
         Command::Replay { fixture } => {

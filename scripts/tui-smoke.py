@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise TUI terminal ownership and approval cancellation with a local model.
+"""Exercise TUI terminal ownership, approval cancellation, and reconnection.
 
-Usage: python3 scripts/tui-smoke.py [path/to/qin]
-Uses only the Python standard library; no credentials or remote services.
+Usage: python3 scripts/tui-smoke.py [path/to/qin] [--reconnect]
+Uses a local model stub. The reconnect check requires tmux.
 """
 import errno
 import fcntl
+import hashlib
 import http.server
 import json
 import os
@@ -15,6 +16,7 @@ import re
 import select
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -46,7 +48,16 @@ class Model(http.server.BaseHTTPRequestHandler):
         turn = sum(message["role"] == "user" for message in messages)
         last_user = max(index for index, message in enumerate(messages) if message["role"] == "user")
         current_turn_has_tool = any(message["role"] == "tool" for message in messages[last_user + 1:])
-        if turn == 1 and not current_turn_has_tool:
+        if "<user_request>\nreconnect smoke\n</user_request>" in messages[last_user]["content"]:
+            if current_turn_has_tool:
+                message = {"role": "assistant", "content": "QIN_RECONNECTED"}
+            else:
+                message = {"role": "assistant", "content": None, "tool_calls": [
+                    call("offline-output", "printf 'QIN_BEFORE_DISCONNECT\\n'; while [ ! -f reconnect-continue ]; do sleep 0.1; done; printf 'QIN_OFFLINE\\n'"),
+                    call("offline-approval", "rm protected-file"),
+                    call("offline-input", "printf 'QIN_WAITING_FOR_INPUT\\n'; read answer; test \"$answer\" = resumed-answer && test -f protected-file", interactive=True),
+                ]}
+        elif turn == 1 and not current_turn_has_tool:
             message = {"role": "assistant", "content": None, "tool_calls": [
                 call("captured", "test ! -t 0 && printf 'QIN_CAPTURED\\n'"),
                 call("terminal", "printf 'QIN_PROMPT\\n'; read answer; test \"$answer\" = terminal-answer && test -t 0 && test -t 1 && test -t 2 && printf '\\033[32mQIN_DIRECT\\033[0m\\n'", interactive=True),
@@ -84,7 +95,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="qin-tui-smoke-") as temporary:
             directory = Path(temporary)
-            config = directory / "config.toml"
+            config = directory / "config with spaces.toml;"
             config.write_text(f'''version = 1
 default_model = "primary"
 [models.primary]
@@ -96,28 +107,35 @@ stream = false
 enabled = false
 data_dir = "{directory}"
 [agent]
-wall_time_seconds = 5
+wall_time_seconds = {20 if "--reconnect" in sys.argv else 5}
 ''')
             config.chmod(0o600)
             (directory / "protected-file").write_text("keep")
             (directory / "patch-file").write_text("keep\nold\nlegacy\n")
-            pid, descriptor = pty.fork()
-            if pid == 0:
-                os.chdir(directory)
-                os.environ["TERM"] = "xterm-256color"
-                os.execv(str(binary), [str(binary), "--config", str(config), "--yes", "--quiet", "tui"])
-            thread.start()
-            fcntl.ioctl(descriptor, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+            reconnect = "--reconnect" in sys.argv
             observed = bytearray()
             answered_queries = 0
 
-            def until(marker, timeout=10):
+            def attach(cwd=directory):
+                nonlocal pid, descriptor, answered_queries
+                observed.clear()
+                answered_queries = 0
+                pid, descriptor = pty.fork()
+                if pid == 0:
+                    os.chdir(cwd)
+                    os.environ["TERM"] = "xterm-256color"
+                    args = [str(binary), "--config", str(config), "--yes", "tui"]
+                    os.execv(str(binary), args if reconnect else [*args, "--local", "--quiet"])
+                fcntl.ioctl(descriptor, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+
+            def until(*markers, timeout=10):
                 nonlocal answered_queries
                 deadline = time.monotonic() + timeout
                 start = len(observed)
                 while time.monotonic() < deadline:
                     plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", observed[start:])
-                    if marker.replace(b" ", b"") in plain.replace(b" ", b""):
+                    compact = plain.replace(b" ", b"")
+                    if all(marker.replace(b" ", b"") in compact for marker in markers):
                         return
                     ready, _, _ = select.select([descriptor], [], [], 0.1)
                     if ready:
@@ -128,16 +146,89 @@ wall_time_seconds = 5
                                 raise
                             chunk = b""
                         if not chunk:
-                            raise AssertionError(f"TUI exited before {marker!r}; tail={observed[-4000:]!r}")
+                            raise AssertionError(f"TUI exited before {markers!r}; tail={observed[-4000:]!r}")
                         observed.extend(chunk)
                         # A real terminal answers DSR cursor-position requests.
                         queries = observed.count(b"\x1b[6n")
                         for _ in range(queries - answered_queries):
                             os.write(descriptor, b"\x1b[1;1R")
                         answered_queries = queries
-                raise AssertionError(f"Timed out waiting for {marker!r}; tail={observed[-1000:]!r}")
+                raise AssertionError(f"Timed out waiting for {markers!r}; tail={observed[-1000:]!r}")
 
+            attach()
+            thread.start()
             until(b"Interactive agent")
+            if reconnect:
+                socket = "qin-" + hashlib.sha256(b"explicit\0" + os.fsencode(config)).hexdigest()[:32]
+                tmux = ["tmux", "-L", socket]
+                tmux_env = {**os.environ, "TMUX_TMPDIR": "/tmp"}
+
+                def wait_for_client():
+                    nonlocal pid
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        ended, status = os.waitpid(pid, os.WNOHANG)
+                        if ended:
+                            pid = None
+                            return os.waitstatus_to_exitcode(status)
+                        time.sleep(0.05)
+                    raise AssertionError("TUI client did not exit")
+
+                def disconnect():
+                    nonlocal descriptor
+                    os.close(descriptor)
+                    descriptor = None
+                    wait_for_client()
+
+                try:
+                    other_dir = directory / "other"
+                    other_dir.mkdir()
+                    os.write(descriptor, b"reconnect smoke\r")
+                    until(b"QIN_BEFORE_DISCONNECT")
+                    disconnect()
+                    (directory / "reconnect-continue").touch()
+
+                    # Wait for the approval while the PTY client is gone.
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        screen = subprocess.check_output([*tmux, "capture-pane", "-p"], env=tmux_env)
+                        if any(line.startswith(b"    QIN_OFFLINE") for line in screen.splitlines()) and b"Allow once" in screen:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        raise AssertionError(f"Detached turn did not reach approval: {screen!r}")
+
+                    attach(other_dir)
+                    until(b"QIN_OFFLINE", b"Allow once")
+                    os.write(descriptor, b"n")
+                    until(b"QIN_WAITING_FOR_INPUT")
+                    # Explicit detach works while a command owns the terminal.
+                    os.write(descriptor, b"\x02d")
+                    assert wait_for_client() == 0
+                    os.close(descriptor)
+                    descriptor = None
+
+                    attach(other_dir)
+                    until(b"QIN_WAITING_FOR_INPUT")
+                    os.write(descriptor, b"resumed-answer\n")
+                    until(b"QIN_RECONNECTED", b"Ready")
+                    requests = Model.requests
+                    assert len(requests) == 2, "Reattach repeated the turn"
+                    results = {m["tool_call_id"]: m["content"]
+                               for m in requests[-1]["messages"] if m["role"] == "tool"}
+                    assert "stdout: QIN_BEFORE_DISCONNECT\nQIN_OFFLINE" in results["offline-output"]
+                    assert results["offline-input"].startswith("exit_code=0\n")
+                    assert (directory / "protected-file").read_text() == "keep"
+                    os.write(descriptor, b"/exit\r")
+                    assert wait_for_client() == 0
+                    check = subprocess.run([*tmux, "has-session", "-t", "qin"], env=tmux_env,
+                                           capture_output=True, check=False)
+                    assert check.returncode != 0, "Exiting left the hosted TUI running"
+                    print("TUI reconnect smoke passed: offline output, pending approval, interactive input, clean exit")
+                finally:
+                    subprocess.run([*tmux, "kill-server"], env=tmux_env, capture_output=True, check=False)
+                return
+
             os.write(descriptor, b"terminal smoke\r")
             until(b"QIN_PROMPT")
             os.write(descriptor, b"terminal-answer\n")
@@ -163,9 +254,7 @@ wall_time_seconds = 5
             os.write(descriptor, b"\x1b[Z")
             os.write(descriptor, b"\x1b[Z")
             until(b"always")
-            os.write(descriptor, b"live yolo patch")
-            until(b"live yolo patch")
-            os.write(descriptor, b"\r")
+            os.write(descriptor, b"live yolo patch\r")
             until(b"Allow once")
             os.write(descriptor, b"\x1b[Z")
             os.write(descriptor, b"\x1b[Z")

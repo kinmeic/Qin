@@ -1214,7 +1214,7 @@ pub fn initialize(resolver: &ConfigPathResolver, options: &InitOptions) -> Resul
 
     let mut backup_path = None;
     if existing {
-        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
+        let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%.6fZ");
         let backup = path.with_extension(format!("toml.bak.{stamp}"));
         fs::rename(path, &backup).with_context(|| {
             format!(
@@ -1304,7 +1304,7 @@ pub(crate) fn write_config_content(
 
     let mut backup_path = None;
     if existing {
-        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
+        let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%.6fZ");
         let backup = path.with_extension(format!("toml.bak.{stamp}"));
         fs::rename(path, &backup).with_context(|| {
             format!(

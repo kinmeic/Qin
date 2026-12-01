@@ -389,7 +389,7 @@ fn ensure_trusted_elevation_target(executable: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn privilege_helper() -> Option<PathBuf> {
+pub(crate) fn privilege_helper() -> Option<PathBuf> {
     [
         "/usr/bin/sudo",
         "/bin/sudo",
@@ -403,22 +403,24 @@ fn privilege_helper() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn trusted_root_executable(path: &Path) -> bool {
+pub(crate) fn trusted_root_executable(path: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let trusted_metadata = |metadata: fs::Metadata, directory: bool| {
-        (if directory {
-            metadata.is_dir()
-        } else {
-            metadata.is_file()
-        }) && metadata.uid() == 0
-            && metadata.permissions().mode() & 0o022 == 0
-    };
+    let trusted_owner =
+        |metadata: &fs::Metadata| metadata.uid() == 0 && metadata.permissions().mode() & 0o022 == 0;
 
-    fs::metadata(path).is_ok_and(|metadata| trusted_metadata(metadata, false))
-        && path.parent().is_some_and(|parent| {
-            fs::metadata(parent).is_ok_and(|metadata| trusted_metadata(metadata, true))
+    let Ok(real_path) = path.canonicalize() else {
+        return false;
+    };
+    real_path.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && trusted_owner(&metadata) && metadata.permissions().mode() & 0o111 != 0
+    }) && [path, &real_path].into_iter().all(|binary| {
+        binary.ancestors().skip(1).all(|directory| {
+            directory
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_dir() && trusted_owner(&metadata))
         })
+    })
 }
 
 #[cfg(unix)]
@@ -930,65 +932,35 @@ mod tests {
         );
     }
 
-    /// Builds a real minisign signature for `message` and returns
-    /// (public key base64, signature file text) in the minisign formats.
-    fn minisign_test_vector(message: &[u8]) -> (String, String) {
-        use base64::Engine;
-        use blake2::Digest as _;
-        use ed25519_dalek::{Signer, SigningKey};
-
-        let key_id = [7_u8; 8];
-        let signing = SigningKey::from_bytes(&[42_u8; 32]);
-        let public = signing.verifying_key();
-
-        let mut key_bytes = b"Ed".to_vec();
-        key_bytes.extend_from_slice(&key_id);
-        key_bytes.extend_from_slice(public.as_bytes());
-        let public_b64 = base64::engine::general_purpose::STANDARD.encode(key_bytes);
-
-        let prehash = blake2::Blake2b512::digest(message);
-        let signature = signing.sign(&prehash);
-        let mut sig_bytes = b"ED".to_vec();
-        sig_bytes.extend_from_slice(&key_id);
-        sig_bytes.extend_from_slice(&signature.to_bytes());
-
-        let trusted_comment = "timestamp\t1700000000\tfile:SHA256SUMS";
-        let mut global_input = signature.to_bytes().to_vec();
-        global_input.extend_from_slice(trusted_comment.as_bytes());
-        let global = signing.sign(&global_input);
-
-        let text = format!(
-            "untrusted comment: qin test key\n{}\ntrusted comment: {}\n{}\n",
-            base64::engine::general_purpose::STANDARD.encode(sig_bytes),
-            trusted_comment,
-            base64::engine::general_purpose::STANDARD.encode(global.to_bytes())
-        );
-        (public_b64, text)
-    }
+    // Checksum fixture signed with a deterministic test-only Ed25519 key.
+    const TEST_CHECKSUMS: &[u8] = b"abc123  qin-v1.0.0-linux-x86_64.tar.gz\n";
+    const TEST_PUBLIC_KEY: &str = "RWQHBwcHBwcHBxl/ayPhbIUyxqvIOPrNXqeJvgx2spIDNAOb+os9No1h";
+    const TEST_SIGNATURE: &[u8] = concat!(
+        "untrusted comment: qin test key\n",
+        "RUQHBwcHBwcHB1DHXeeae9Xf3/Xnlsaz8ooLyWiuJPW8+jGxDDm8hAci6LRSBbyOm7NOnV4POVA09VXhBNX4Ieh/6z6JunTLmgA=\n",
+        "trusted comment: timestamp\t1700000000\tfile:SHA256SUMS\n",
+        "VyEZucZLIP9R8LfULmRK6jkXc8u54t8qs/HViMhxyFr/5NHe1xwM7vmKCW8UYxLvm0jJ1sKqwLQtHbzjYfdwDw==\n",
+    ).as_bytes();
 
     #[test]
     fn verifies_a_valid_minisign_signature() {
-        let body = b"abc123  qin-v1.0.0-linux-x86_64.tar.gz\n";
-        let (public_key, signature) = minisign_test_vector(body);
-        verify_checksum_signature_with_key(&public_key, body, signature.as_bytes()).unwrap();
+        verify_checksum_signature_with_key(TEST_PUBLIC_KEY, TEST_CHECKSUMS, TEST_SIGNATURE)
+            .unwrap();
     }
 
     #[test]
     fn rejects_a_tampered_checksum_body() {
-        let body = b"abc123  qin-v1.0.0-linux-x86_64.tar.gz\n";
-        let (public_key, signature) = minisign_test_vector(body);
         let tampered = b"deadbeef  qin-v1.0.0-linux-x86_64.tar.gz\n";
         assert!(
-            verify_checksum_signature_with_key(&public_key, tampered, signature.as_bytes())
-                .is_err()
+            verify_checksum_signature_with_key(TEST_PUBLIC_KEY, tampered, TEST_SIGNATURE).is_err()
         );
     }
 
     #[test]
     fn rejects_a_malformed_signature() {
-        let (public_key, _) = minisign_test_vector(b"body");
         assert!(
-            verify_checksum_signature_with_key(&public_key, b"body", b"not a signature").is_err()
+            verify_checksum_signature_with_key(TEST_PUBLIC_KEY, TEST_CHECKSUMS, b"not a signature")
+                .is_err()
         );
         assert!(verify_checksum_signature_with_key("!!!", b"body", b"x").is_err());
     }
@@ -1036,9 +1008,7 @@ mod tests {
         minisign_verify::PublicKey::from_base64(RELEASE_PUBLIC_KEY)
             .expect("RELEASE_PUBLIC_KEY must be a valid minisign public key");
         // ...and signatures made by any other key must fail closed.
-        let body = b"abc  qin.tar.gz\n";
-        let (_, signature) = minisign_test_vector(body);
-        assert!(verify_checksum_signature(body, signature.as_bytes()).is_err());
+        assert!(verify_checksum_signature(TEST_CHECKSUMS, TEST_SIGNATURE).is_err());
     }
 
     #[test]

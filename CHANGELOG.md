@@ -2,6 +2,14 @@
 
 All notable changes to `qin` are documented here.
 
+## 0.6.10
+
+- Keep Unix TUI turns, output, approvals, and interactive commands in a private tmux session that survives terminal disconnects. Run `qin tui` again to reconnect.
+- Offer to install a missing tmux through the host package manager after explicit confirmation, then start the TUI. Use `qin tui --local` for foreground operation.
+- Update bundled SQLite, URL handling, QUIC lockfile entries, and rustix for published advisories. Replace the unmaintained chrono dependency with Jiff and use a fixed signature verification fixture in updater tests. The bundled SQLite upgrade raises the minimum Rust version to 1.89.
+- Validate SQLite journal paths before opening the database and harden executable checks for system package installation and updater privilege delegation.
+- Build native OpenWrt packages with the official 25.12.6 SDKs and refresh their pinned checksums.
+
 ## 0.6.9
 
 - Applied TUI approval-mode changes immediately to the active turn. Switching to YOLO now approves pending and subsequent tool requests without leaving stale confirmation dialogs, while tool restrictions and forbidden-command rules remain enforced.
