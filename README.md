@@ -216,7 +216,21 @@ The hosted TUI keeps the working directory, environment, and startup options fro
 
 Type a request and press Enter. The conversation, tool activity, and approval prompts stay in the TUI. Ordinary shell commands stream their output in the conversation; recognized interactive commands such as `sudo`, `ssh`, and terminal editors temporarily take control of the terminal. Set `interactive=true` for another shell command that must read from the terminal or run a full-screen interface. During terminal handoff, the child inherits terminal stdin, stdout, and stderr; its output appears directly, retains terminal control sequences, and is not captured or redacted by qin. The tool result records its exit status. TUI approval waits respect cancellation and the turn deadline. Streamed command output keeps its original row spacing, and Markdown tables in completed answers are aligned by terminal display width.
 
-The borderless input uses a `#313131` background, `#7D8185` placeholder, and `#C8D1D9` text. It starts with one editable row between blank top/bottom padding rows; Ctrl+J or Shift+Enter adds rows, and long messages wrap and scroll. A `> ` prompt occupies the first two columns, with input beginning in column three. Its two footer rows contain approval mode, model name, `CTX` (tokens / percentage of the context window used), `USAGE` (input + output tokens for the current turn), and status together on the first row, followed by shortcuts on the second. Long model names and statuses are shortened to fit. The title bar shows the running qin version, CPU utilization across all cores, available memory / total capacity, and used / total disk space for the filesystem containing the launch directory. Statistics are sampled in the background once per second on Linux/OpenWrt and macOS; unavailable readings show `--`. Available memory includes reclaimable cache, capacity uses decimal GB (MB below 1 GB), and CPU appears after the first sampling interval.
+Type `/` to browse local commands. Use ↑/↓ to choose, Tab to complete, and Enter to run the completed command. `/status` shows the session, storage backend, working directory, model, context window and approval mode. Escape closes the menu without deleting the draft.
+
+| Keys | Action |
+| --- | --- |
+| ← / →, Backspace / Delete | Move or delete one displayed character, including combined emoji |
+| Home / End or Ctrl+A / Ctrl+E | Jump to the start or end of the current line |
+| Ctrl+W / Ctrl+K | Delete the previous word or the text to the end of the line |
+| Ctrl+J or Shift+Enter | Insert a line break |
+| ↑ / ↓ | Move between lines, then browse recent prompts and return to the draft |
+| Ctrl+R | Search the last 100 prompts in this TUI session. Enter restores a match for editing and Esc keeps the draft |
+| PgUp / PgDn, Ctrl+L | Scroll the conversation or return to the latest output |
+
+The footer shows approval mode, model, context usage (`CTX`), turn tokens (`USAGE`), status and contextual shortcuts. Smaller terminals prioritize approval mode and status. The header shows machine statistics when space permits. The input grows to seven rows and scrolls with the cursor.
+
+When a command needs approval, review the command in the bottom panel. Use ↑/↓ or PgUp/PgDn to inspect long requests. Enter, Esc or N denies the request. Y allows it once. A is available only for ordinary shell commands and applies to the current task.
 
 Press Shift+Tab to cycle `always → on risk → auto → YOLO → always`. The initial mode follows `permissions.approval`; `--yes` starts in `auto`. `Always` asks even for read-only tools, `on risk` uses the configured risk rules, and `auto` approves ordinary operations while still asking for high-risk actions. `YOLO` skips all tool approval prompts, including high-risk actions, while tool restrictions, forbidden operations, and `--dry-run` still apply; sudo may still ask for a password at the terminal. Mode changes apply immediately to the active turn, last for this TUI session, and do not change the configuration file. Switching to YOLO automatically approves a pending tool request and subsequent tool requests in that turn. Token counts use provider-reported usage when available and show `~` when estimated.
 

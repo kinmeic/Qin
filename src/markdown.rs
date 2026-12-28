@@ -99,7 +99,7 @@ fn paint(text: &str, code: &str, color: bool) -> String {
     }
 }
 
-fn parse_heading(line: &str) -> Option<&str> {
+pub(crate) fn parse_heading(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     let marks = trimmed.chars().take_while(|ch| *ch == '#').count();
     if (1..=6).contains(&marks) {

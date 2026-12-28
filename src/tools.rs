@@ -989,7 +989,17 @@ async fn shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<ToolResult> {
         || !is_read_only_command(command);
     if needs_approval && (high_risk || !*ctx.approve_all_commands) {
         let choices = if high_risk { "[y/N]" } else { "[y/N/All]" };
-        let message = if ctx.events.shows_command_details() {
+        let message = if ctx.events.is_tui() {
+            // The original activity may have scrolled out of view.
+            let scope = if elevated || invokes_elevation {
+                "Elevated command"
+            } else if high_risk {
+                "High-risk command"
+            } else {
+                "Shell command"
+            };
+            format!("{scope}\n{}", redact(command))
+        } else if ctx.events.shows_command_details() {
             // tool_started already displays the full command.
             format!("Allow this command? {choices} ")
         } else {
@@ -2040,7 +2050,12 @@ fn request_approval(
         tool_call_id: ctx.tool_call_id,
         approval_id: &approval_id,
         tool_name: ctx.tool_name,
-        reason: message,
+        // Keep the TUI command preview out of durable approval metadata.
+        reason: if ctx.events.is_tui() && ctx.tool_name == "shell" {
+            "Shell command approval requested"
+        } else {
+            message
+        },
         high_risk,
         allow_all,
     })?;

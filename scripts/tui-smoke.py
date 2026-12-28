@@ -192,7 +192,8 @@ wall_time_seconds = {20 if "--reconnect" in sys.argv else 5}
                     deadline = time.monotonic() + 8
                     while time.monotonic() < deadline:
                         screen = subprocess.check_output([*tmux, "capture-pane", "-p"], env=tmux_env)
-                        if any(line.startswith(b"    QIN_OFFLINE") for line in screen.splitlines()) and b"Allow once" in screen:
+                        if (any(line.startswith(b"    QIN_OFFLINE") for line in screen.splitlines())
+                                and b"Allow once" in screen and b"rm protected-file" in screen):
                             break
                         time.sleep(0.05)
                     else:
@@ -229,7 +230,10 @@ wall_time_seconds = {20 if "--reconnect" in sys.argv else 5}
                     subprocess.run([*tmux, "kill-server"], env=tmux_env, capture_output=True, check=False)
                 return
 
-            os.write(descriptor, b"terminal smoke\r")
+            # Complete /status locally, then edit "terminal smoke" with both arrows.
+            os.write(descriptor, b"/st\t\r")
+            until(b"Session  ")
+            os.write(descriptor, b"terminal soe\x1b[D\x1b[Dm\x1b[Ck\r")
             until(b"QIN_PROMPT")
             os.write(descriptor, b"terminal-answer\n")
             until(b"QIN_FINISHED")
@@ -237,6 +241,8 @@ wall_time_seconds = {20 if "--reconnect" in sys.argv else 5}
             assert b"\x1b[32mQIN_DIRECT\x1b[0m" in observed, "Interactive stdout lost TTY/control sequences"
             assert b"QIN_CAPTURED" in observed, "Ordinary output missing from TUI"
             messages = Model.requests[-1]["messages"]
+            assert any(m["role"] == "user" and "<user_request>\nterminal smoke\n</user_request>" in m["content"]
+                       for m in messages), messages
             results = {message["tool_call_id"]: message["content"] for message in messages if message["role"] == "tool"}
             assert results["captured"].startswith("exit_code=0\nstdout: QIN_CAPTURED")
             assert results["terminal"].startswith("exit_code=0\n[Interactive command output")

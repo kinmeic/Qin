@@ -1,5 +1,15 @@
 # Code audit
 
+## 0.7.0 review
+
+This review focused on TUI input and rendering, session transitions, terminal handoff and approval handling. It also covered dependency advisories and spot checks of model response limits, tool approval paths and update verification.
+
+- Approval dialogs accepted Ctrl+A as an ordinary A and Ctrl+Y as Y. Control and Alt combinations no longer count as answers. Ctrl+C still cancels a pending turn. Bracketed paste cannot alter the draft behind a confirmation.
+- A long request could push the choices off screen, and the prompt could refer to a shell command hidden behind the dialog. The TUI now includes the redacted command in a paged panel with separate actions. The preview is excluded from durable shell approval metadata.
+- Starting a new session retained previous prompts in the input history. Session changes now discard that history and its saved draft.
+- Idle redraws repeatedly wrapped the full transcript. Redraws now follow events and system samples, and wrapping stops once the requested rows are available.
+- RustSec database [a2b2d22](https://github.com/RustSec/advisory-db/commit/a2b2d223778c83426a56eee2f20ae3eb3127c50e) flagged serde_json 1.0.151 under RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. Updated to 1.0.157, replaced four yanked package versions and reran `cargo audit` with no findings. The advisories describe dependencies and do not establish that every affected code path was used by Qin.
+
 ## December 2026 release review
 
 - Audited the v0.6.12 lockfile using RustSec advisory database commit [de4a3c7](https://github.com/RustSec/advisory-db/commit/de4a3c7e9234de943aab02d2def9a317873c6dc4). The refreshed lockfile cleared six vulnerability advisories, an unsoundness warning in rustix, and an unmaintained-dependency warning for chrono. SQLite is bundled and was upgraded with rusqlite. The QUIC crates appeared in the lockfile, while Qin's current build leaves HTTP/3 disabled. The affected curve implementation was used by test signing only. Replacing it with a fixed signed fixture preserves the updater's signature verification tests.

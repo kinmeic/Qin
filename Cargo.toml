@@ -1,6 +1,6 @@
 [package]
 name = "qin"
-version = "0.6.12"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Use natural language to operate Linux, macOS, and OpenWrt without memorizing commands or flags"
@@ -38,6 +38,7 @@ tar = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "time"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
+unicode-segmentation = "1"
 unicode-width = "0.2.0"
 
 [profile.release]

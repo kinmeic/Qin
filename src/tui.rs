@@ -16,12 +16,16 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap};
 use tokio::sync::watch;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::approval::ApprovalMode;
 use crate::event::{self as qin_event, EventSink, TuiEvent};
 use crate::state::{StateStore, StoredMessage};
 use crate::system_stats::{Sampler, SystemStats};
+
+mod palette;
+use palette::Palette;
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 const MAX_ENTRY_BYTES: usize = 128 * 1024;
@@ -78,8 +82,16 @@ struct App {
     streaming_index: Option<usize>,
     last_streamed_answer: Option<String>,
     input: String,
+    // Byte offset at a grapheme boundary.
+    input_cursor: usize,
     input_history: Vec<String>,
     history_index: Option<usize>,
+    draft: (String, usize),
+    palette: Palette,
+    approval_page: usize,
+    last_approval_page: std::cell::Cell<usize>,
+    directory: String,
+    started: Option<std::time::Instant>,
     scroll_from_bottom: usize,
     active_command_output: Option<(String, usize)>,
     busy: bool,
@@ -145,8 +157,15 @@ impl App {
             streaming_index: None,
             last_streamed_answer: None,
             input: String::new(),
+            input_cursor: 0,
             input_history: Vec::new(),
             history_index: None,
+            draft: Default::default(),
+            palette: Palette::default(),
+            approval_page: 0,
+            last_approval_page: Default::default(),
+            directory: String::new(),
+            started: None,
             scroll_from_bottom: 0,
             active_command_output: None,
             busy: false,
@@ -201,7 +220,33 @@ impl App {
         }
 
         if let Some(approval) = self.pending_approval.as_ref() {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                && !(key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('c' | 'C')))
+            {
+                return;
+            }
             let answer = match key.code {
+                KeyCode::PageDown | KeyCode::Down => {
+                    self.approval_page = self
+                        .approval_page
+                        .saturating_add(1)
+                        .min(self.last_approval_page.get());
+                    return;
+                }
+                KeyCode::PageUp | KeyCode::Up => {
+                    self.approval_page = self
+                        .approval_page
+                        .min(self.last_approval_page.get())
+                        .saturating_sub(1);
+                    return;
+                }
+                KeyCode::Home => {
+                    self.approval_page = 0;
+                    return;
+                }
                 KeyCode::Char('y' | 'Y') => Some("y"),
                 KeyCode::Char('a' | 'A') if approval.allow_all => Some("a"),
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => Some("n"),
@@ -226,6 +271,12 @@ impl App {
         }
 
         if self.confirmation.is_some() {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
             match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     self.confirmation = None;
@@ -240,8 +291,24 @@ impl App {
             return;
         }
 
+        if self.palette_key(key) {
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
+                KeyCode::Char('a') => {
+                    self.input_cursor = self.line_start();
+                    return;
+                }
+                KeyCode::Char('e') => {
+                    self.input_cursor = self.line_end();
+                    return;
+                }
+                KeyCode::Char('k') => {
+                    let end = self.line_end();
+                    self.edit_input(self.input_cursor..end, "");
+                    return;
+                }
                 KeyCode::Char('c') => {
                     if self.busy {
                         self.request_cancel();
@@ -255,7 +322,7 @@ impl App {
                     return;
                 }
                 KeyCode::Char('j') => {
-                    self.input.push('\n');
+                    self.edit_input(self.input_cursor..self.input_cursor, "\n");
                     self.scroll_from_bottom = 0;
                     return;
                 }
@@ -264,11 +331,13 @@ impl App {
                     return;
                 }
                 KeyCode::Char('u') => {
-                    self.input.clear();
+                    self.set_input(String::new());
                     return;
                 }
                 KeyCode::Char('w') => {
-                    remove_previous_word(&mut self.input);
+                    let prefix = self.input[..self.input_cursor].trim_end();
+                    let start = prefix.trim_end_matches(|c: char| !c.is_whitespace()).len();
+                    self.edit_input(start..self.input_cursor, "");
                     return;
                 }
                 KeyCode::Char('l') => {
@@ -281,7 +350,7 @@ impl App {
 
         match key.code {
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.input.push('\n');
+                self.edit_input(self.input_cursor..self.input_cursor, "\n");
                 self.scroll_from_bottom = 0;
             }
             KeyCode::Enter => self.submit(requests),
@@ -291,29 +360,116 @@ impl App {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && !character.is_control() =>
             {
-                self.input.push(character);
-                self.history_index = None;
+                self.edit_input(
+                    self.input_cursor..self.input_cursor,
+                    character.encode_utf8(&mut [0; 4]),
+                );
+                self.scroll_from_bottom = 0;
+            }
+            KeyCode::Home => self.input_cursor = self.line_start(),
+            KeyCode::End => self.input_cursor = self.line_end(),
+            KeyCode::Left => self.input_cursor = self.previous_boundary(),
+            KeyCode::Right => self.input_cursor = self.next_boundary(),
+            KeyCode::Delete => {
+                self.edit_input(self.input_cursor..self.next_boundary(), "");
                 self.scroll_from_bottom = 0;
             }
             KeyCode::Backspace => {
-                self.input.pop();
+                self.edit_input(self.previous_boundary()..self.input_cursor, "");
                 self.scroll_from_bottom = 0;
             }
-            KeyCode::Up if !self.busy && !self.input.contains('\n') => self.previous_prompt(),
+            KeyCode::Up if self.line_start() > 0 => self.move_line(false),
+            KeyCode::Down if self.line_end() < self.input.len() => self.move_line(true),
+            KeyCode::Up if !self.busy => self.previous_prompt(),
             KeyCode::Down if !self.busy && self.history_index.is_some() => self.next_prompt(),
             KeyCode::PageUp => self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(8),
             KeyCode::PageDown => {
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(8)
             }
-            KeyCode::Esc => self.input.clear(),
+            KeyCode::Esc => self.set_input(String::new()),
             _ => {}
         }
     }
 
-    fn handle_paste(&mut self, text: String) {
-        self.input.extend(text.chars().filter(|character| {
-            *character == '\n' || *character == '\t' || !character.is_control()
-        }));
+    fn line_start(&self) -> usize {
+        self.input[..self.input_cursor]
+            .rfind('\n')
+            .map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.input[self.input_cursor..]
+            .find('\n')
+            .map_or(self.input.len(), |i| self.input_cursor + i)
+    }
+
+    fn move_line(&mut self, down: bool) {
+        let column = self.input[self.line_start()..self.input_cursor]
+            .graphemes(true)
+            .count();
+        self.input_cursor = if down {
+            self.line_end() + 1
+        } else {
+            self.line_start() - 1
+        };
+        let start = self.line_start();
+        let end = self.line_end();
+        self.input_cursor = self.input[start..end]
+            .grapheme_indices(true)
+            .nth(column)
+            .map_or(end, |(i, _)| start + i);
+    }
+
+    fn set_input(&mut self, text: String) {
+        self.palette = Palette::default();
+        self.history_index = None;
+        self.input_cursor = text.len();
+        self.input = text;
+    }
+
+    fn previous_boundary(&self) -> usize {
+        self.input[..self.input_cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn next_boundary(&self) -> usize {
+        self.input_cursor
+            + self.input[self.input_cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len)
+    }
+
+    fn edit_input(&mut self, range: std::ops::Range<usize>, text: &str) {
+        self.palette = Palette::default();
+        let end = range.start + text.len();
+        self.input.replace_range(range, text);
+        // An edit can join adjacent characters into a single grapheme.
+        self.input_cursor = if end == self.input.len() {
+            end
+        } else {
+            self.input
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .find(|&i| i >= end)
+                .unwrap_or(self.input.len())
+        };
+        self.history_index = None;
+    }
+
+    fn handle_paste(&mut self, mut text: String) {
+        if self.pending_approval.is_some() || self.confirmation.is_some() {
+            return;
+        }
+        text = qin_event::sanitize_terminal(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        if let Some(query) = &mut self.palette.search {
+            query.push_str(&text.replace(['\n', '\t'], " "));
+            self.palette.selected = 0;
+            return;
+        }
+        self.edit_input(self.input_cursor..self.input_cursor, &text);
         self.scroll_from_bottom = 0;
     }
 
@@ -322,8 +478,8 @@ impl App {
         if prompt.is_empty() {
             return;
         }
-        if matches!(prompt.as_str(), "/help" | "/new" | "/exit" | "/quit") {
-            self.input.clear();
+        if prompt == "/quit" || palette::COMMANDS.iter().any(|(name, _)| *name == prompt) {
+            self.set_input(String::new());
             self.run_slash_command(&prompt, requests);
             return;
         }
@@ -349,11 +505,11 @@ impl App {
             text: qin_event::sanitize_terminal(&qin_event::redact(&prompt)),
         });
         self.input_history.push(prompt);
+        self.draft = Default::default();
         if self.input_history.len() > 100 {
             self.input_history.remove(0);
         }
-        self.input.clear();
-        self.history_index = None;
+        self.set_input(String::new());
         self.busy = true;
         self.streaming_index = None;
         self.last_streamed_answer = None;
@@ -365,19 +521,37 @@ impl App {
         self.token_usage_estimated = false;
         self.context_tokens = None;
         self.context_estimated = true;
+        self.started = Some(std::time::Instant::now());
         self.status = "Working…".into();
         self.scroll_from_bottom = 0;
     }
 
     fn run_slash_command(&mut self, prompt: &str, requests: &Sender<WorkerRequest>) {
         match prompt.trim() {
-            "/help" => self.push_activity(
-                "Commands: /new starts a session, /help shows this help, /exit quits. Enter sends; Ctrl+J inserts a newline; Ctrl+C cancels the current turn. Shift+Tab cycles approval: always → on risk → auto → YOLO. Changes apply immediately, including to the current turn. Auto still asks for high-risk actions; YOLO skips all tool approvals but keeps tool restrictions and forbidden-command rules. Mode changes last for this TUI session.",
-            ),
+            "/help" => self.push_activity(concat!(
+                "Keyboard shortcuts\n",
+                "Enter     Send          Ctrl+J      New line\n",
+                "Ctrl+R    Find prompt   ↑ / ↓       Lines or history\n",
+                "Ctrl+A/E  Line edges    Ctrl+W/K    Erase word / to end\n",
+                "PgUp/Dn   Scroll        Ctrl+L      Latest output\n",
+                "Ctrl+C    Cancel / exit Shift+Tab   Change approval mode\n",
+                "Approval changes apply immediately. YOLO skips all approvals.\n",
+                "/status   Session       /new        New session     /exit   Quit"
+            )),
+            "/status" => self.push_activity(&format!(
+                "Session  {}  ·  {}\nFolder   {}\nModel    {}  ·  {} tokens\nApproval {}",
+                self.session_id,
+                self.backend,
+                self.directory,
+                self.model_name,
+                self.context_window,
+                self.approval_mode.label()
+            )),
             "/new" => self.begin_new_session(requests),
             "/exit" | "/quit" => {
                 if self.busy {
-                    self.status = "Wait for the active turn to finish, or press Ctrl+C to cancel".into();
+                    self.status =
+                        "Wait for the active turn to finish, or press Ctrl+C to cancel".into();
                 } else {
                     self.should_exit = true;
                 }
@@ -426,8 +600,11 @@ impl App {
             .history_index
             .unwrap_or(self.input_history.len())
             .saturating_sub(1);
+        if self.history_index.is_none() {
+            self.draft = (std::mem::take(&mut self.input), self.input_cursor);
+        }
+        self.set_input(self.input_history[index].clone());
         self.history_index = Some(index);
-        self.input = self.input_history[index].clone();
     }
 
     fn next_prompt(&mut self) {
@@ -435,11 +612,12 @@ impl App {
             return;
         };
         if index + 1 >= self.input_history.len() {
-            self.history_index = None;
-            self.input.clear();
+            let (text, cursor) = std::mem::take(&mut self.draft);
+            self.set_input(text);
+            self.input_cursor = cursor;
         } else {
+            self.set_input(self.input_history[index + 1].clone());
             self.history_index = Some(index + 1);
-            self.input = self.input_history[index + 1].clone();
         }
     }
 
@@ -623,6 +801,7 @@ impl App {
                         let _ = reply.send("y".into());
                         self.status = "Approval granted (YOLO)".into();
                     } else {
+                        self.approval_page = 0;
                         self.pending_approval = Some(PendingApproval {
                             message: qin_event::sanitize_terminal(&qin_event::redact(&message)),
                             allow_all,
@@ -662,6 +841,7 @@ impl App {
                 self.streaming_index = None;
                 self.active_command_output = None;
                 self.busy = false;
+                self.started = None;
                 self.cancellation = None;
                 self.approval_updates = None;
                 if !message.is_empty() {
@@ -681,12 +861,17 @@ impl App {
             "session_changed" => {
                 self.session_id = message;
                 self.entries.clear();
+                self.input_history.clear();
+                self.history_index = None;
+                self.draft = Default::default();
+                self.palette = Palette::default();
                 self.streaming_index = None;
                 self.last_streamed_answer = None;
                 self.active_command_output = None;
                 self.status = "New session".into();
                 self.scroll_from_bottom = 0;
                 self.busy = false;
+                self.started = None;
                 self.cancellation = None;
                 self.approval_updates = None;
                 self.input_token_usage = 0;
@@ -787,7 +972,8 @@ pub async fn run(
         initial_messages,
         approval_mode,
     );
-    app.push_activity(&format!("Working directory: {}", cwd.display()));
+    app.directory = qin_event::sanitize_terminal(&qin_event::redact(&cwd.display().to_string()))
+        .replace(['\n', '\t'], " ");
     let result = event_loop(
         &mut terminal,
         &mut screen,
@@ -927,14 +1113,17 @@ fn event_loop(
     events: &Receiver<TuiEvent>,
 ) -> Result<()> {
     let stats = Sampler::start();
+    let mut dirty = true;
     while !app.should_exit {
         if let Ok(snapshot) = stats.receiver.try_recv() {
+            dirty = true;
             app.system_stats = snapshot;
         }
         // Bound each drain so a busy producer cannot starve keys or redraws.
         for _ in 0..128 {
             match events.try_recv() {
                 Ok(event) => {
+                    dirty = true;
                     let was_active = screen.active;
                     app.handle_event(event, screen)?;
                     if !was_active && screen.active {
@@ -953,8 +1142,19 @@ fn event_loop(
 
         if screen.active {
             if event::poll(Duration::from_millis(40))? {
+                dirty = true;
                 match event::read()? {
-                    Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
+                    Event::Key(key)
+                        if key.kind == crossterm::event::KeyEventKind::Press
+                            || (key.kind == crossterm::event::KeyEventKind::Repeat
+                                && matches!(
+                                    key.code,
+                                    KeyCode::Left
+                                        | KeyCode::Right
+                                        | KeyCode::Backspace
+                                        | KeyCode::Delete
+                                )) =>
+                    {
                         app.handle_key(key, requests);
                     }
                     Event::Paste(text) => app.handle_paste(text),
@@ -962,10 +1162,14 @@ fn event_loop(
                     _ => {}
                 }
             }
-            terminal.draw(|frame| draw(frame, app))?;
+            if dirty {
+                terminal.draw(|frame| draw(frame, app))?;
+                dirty = false;
+            }
         } else {
             match events.recv_timeout(Duration::from_millis(40)) {
                 Ok(event) => {
+                    dirty = true;
                     let was_active = screen.active;
                     app.handle_event(event, screen)?;
                     if !was_active && screen.active {
@@ -984,8 +1188,11 @@ fn event_loop(
 
 fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let area = frame.area();
-    let (input_lines, cursor_column) =
-        input_layout(&app.input, area.width.saturating_sub(3).max(1));
+    let (input_lines, cursor_row, cursor_column) = input_layout(
+        &app.input,
+        app.input_cursor,
+        area.width.saturating_sub(3).max(1),
+    );
     // One content row by default, plus one blank padding row on each side.
     let input_height = input_lines.len().clamp(1, 7) as u16 + 2;
     let chunks = Layout::default()
@@ -1003,7 +1210,25 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .border_style(Style::default().fg(Color::DarkGray));
     let header_inner = header_block.inner(chunks[0]);
     frame.render_widget(header_block, chunks[0]);
-    let stats = app.system_stats.label();
+    let version = format!("  v{}  ", env!("CARGO_PKG_VERSION"));
+    let title = "Interactive agent";
+    let reserved = 5 + version.width() + title.width() + 2;
+    let mut stats = app.system_stats.label();
+    if stats.width() + reserved > area.width as usize {
+        stats.clear();
+    }
+    let remaining = (area.width as usize).saturating_sub(reserved + stats.width());
+    let directory = if remaining >= 12 && !app.directory.is_empty() && !app.entries.is_empty() {
+        let name = app.directory.rsplit('/').next().unwrap_or_default();
+        let path = if app.directory.width() + 5 <= remaining || name.is_empty() {
+            &app.directory
+        } else {
+            name
+        };
+        format!("  ·  {}", ellipsize(path, remaining - 5))
+    } else {
+        String::new()
+    };
     let header_columns = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(
@@ -1022,11 +1247,13 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("  v{}  ", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::raw("Interactive agent"),
+            Span::styled(version, Style::default().fg(Color::Cyan)),
+            Span::raw(if header_columns[0].width as usize >= reserved - 2 {
+                title
+            } else {
+                ""
+            }),
+            Span::styled(directory, Style::default().fg(Color::DarkGray)),
         ])),
         header_columns[0],
     );
@@ -1037,16 +1264,55 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         header_columns[1],
     );
 
-    let conversation = chunks[1];
-    let lines = wrapped_lines(conversation_lines(&app.entries), conversation.width.max(1));
-    let max_scroll = lines.len().saturating_sub(conversation.height as usize);
-    let scroll = max_scroll.saturating_sub(app.scroll_from_bottom);
-    let visible: Vec<_> = lines
-        .into_iter()
-        .skip(scroll)
-        .take(conversation.height as usize)
-        .collect();
-    frame.render_widget(Paragraph::new(visible), conversation);
+    // Put the decision below the transcript so recent output stays readable.
+    let approval_height = if area.height < 14 {
+        area.height
+    } else {
+        (area.height / 3).max(9)
+    };
+    let panel = Rect::new(
+        area.x,
+        area.bottom() - approval_height,
+        area.width,
+        approval_height,
+    );
+    let mut conversation = chunks[1];
+    if app.pending_approval.is_some() {
+        conversation.height = panel.y.saturating_sub(conversation.y);
+    }
+    if app.entries.is_empty() {
+        if app.palette.search.is_none() && app.choices().is_empty() {
+            welcome(frame, app, conversation);
+        }
+    } else {
+        // Wrap from the tail so typing does not reflow the entire session.
+        let mut lines = Vec::new();
+        let target = app
+            .scroll_from_bottom
+            .saturating_add(conversation.height as usize);
+        for entry in app.entries.iter().rev() {
+            let rows = wrapped_lines(conversation_lines(entry), conversation.width);
+            lines.extend(rows.into_iter().rev());
+            if lines.len() >= target {
+                break;
+            }
+        }
+        let skip = app
+            .scroll_from_bottom
+            .min(lines.len().saturating_sub(conversation.height as usize));
+        let visible: Vec<_> = lines
+            .into_iter()
+            .skip(skip)
+            .take(conversation.height as usize)
+            .rev()
+            .collect();
+        frame.render_widget(Paragraph::new(visible), conversation);
+    }
+    if let Some(approval) = &app.pending_approval {
+        draw_approval(frame, app, approval, panel);
+        return;
+    }
+    palette::render(frame, app, conversation);
 
     let input_style = Style::default().bg(INPUT_BACKGROUND).fg(INPUT_FOREGROUND);
     let input_block = Block::default()
@@ -1056,19 +1322,15 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let input_inner = input_block.inner(chunks[2]);
     let input_scroll = input_lines
         .len()
-        .saturating_sub(input_inner.height as usize);
+        .saturating_sub(input_inner.height as usize)
+        .min(cursor_row);
     let cursor_y = input_inner
         .y
-        .saturating_add(
-            input_lines
-                .len()
-                .saturating_sub(input_scroll)
-                .saturating_sub(1) as u16,
-        )
-        .min(input_inner.bottom().saturating_sub(1));
+        .saturating_add((cursor_row - input_scroll) as u16);
     frame.render_widget(input_block, chunks[2]);
     let input = if app.input.is_empty() {
-        Paragraph::new("Ask qin to do anything").style(input_style.fg(INPUT_PLACEHOLDER))
+        Paragraph::new("Ask Qin anything, or type / for commands")
+            .style(input_style.fg(INPUT_PLACEHOLDER))
     } else {
         Paragraph::new(
             input_lines
@@ -1081,11 +1343,16 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     frame.render_widget(input, input_inner);
     if input_inner.height > 0 && chunks[2].width > 0 {
         frame.render_widget(
-            Paragraph::new("> ").style(input_style),
+            Paragraph::new("> ").style(input_style.fg(Color::Cyan).bold()),
             Rect::new(chunks[2].x, input_inner.y, chunks[2].width.min(2), 1),
         );
     }
-    if !app.terminal_suspended && input_inner.width > 0 && input_inner.height > 0 {
+    if !app.terminal_suspended
+        && app.confirmation.is_none()
+        && app.palette.search.is_none()
+        && input_inner.width > 0
+        && input_inner.height > 0
+    {
         frame.set_cursor_position(Position::new(
             input_inner.x + cursor_column.min(input_inner.width.saturating_sub(1)),
             cursor_y,
@@ -1098,57 +1365,100 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         Paragraph::new(info_line(app, info_rows[0].width)),
         info_rows[0],
     );
+    let hint = if app.palette.search.is_some() {
+        "↑↓ select · Enter restore · Esc cancel"
+    } else if !app.choices().is_empty() {
+        "↑↓ select · Tab complete · Enter confirm · Esc dismiss"
+    } else if app.scroll_from_bottom > 0 {
+        "Ctrl+L latest · PgUp/PgDn scroll"
+    } else if app.busy {
+        "Ctrl+C cancel · Shift+Tab approval · PgUp/PgDn scroll"
+    } else if area.width < 84 {
+        "/ commands · Ctrl+R history · Shift+Tab approval"
+    } else {
+        "/ commands · Ctrl+R history · Shift+Tab approval · Ctrl+J newline · PgUp/PgDn scroll"
+    };
     frame.render_widget(
-        Paragraph::new("Shift+Tab approval · Enter send · Ctrl+J newline · ↑↓ history · PgUp/PgDn scroll · /help")
-            .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
         info_rows[1],
     );
 
-    if let Some(approval) = &app.pending_approval {
-        draw_approval(frame, approval, area);
-    } else if app.confirmation.is_some() {
+    if app.confirmation.is_some() {
         draw_confirmation(frame, area);
     }
 }
 
-fn conversation_lines(entries: &[Entry]) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for entry in entries {
-        let (label, style) = match entry.kind {
-            EntryKind::User => (
-                "you ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            EntryKind::Assistant => (
-                "qin ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            EntryKind::Activity => ("  · ", Style::default().fg(Color::DarkGray)),
-        };
-        let mut parts = entry.text.split('\n');
-        if let Some(first) = parts.next() {
-            lines.push(Line::from(vec![
-                Span::styled(label.to_string(), style),
-                Span::raw(first.to_string()),
-            ]));
-        }
-        for part in parts {
-            lines.push(Line::from(vec![
-                Span::raw("    ".to_string()),
-                Span::raw(part.to_string()),
-            ]));
-        }
-        lines.push(Line::raw(""));
+fn welcome(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let accent = Style::default().fg(Color::Cyan).bold();
+    let dim = Style::default().fg(Color::DarkGray);
+    let width = area.width.min(62);
+    let path = ellipsize(&app.directory, width.saturating_sub(5) as usize);
+    let mut rows = vec![
+        Line::from(vec![
+            Span::styled("  ◆  ", accent),
+            Span::styled("What would you like to work on?", Style::default().bold()),
+        ]),
+        Line::styled(format!("     {path}"), dim),
+        Line::raw(""),
+    ];
+    for (key, action) in [
+        ("/", "Browse commands"),
+        ("Ctrl+R", "Find a previous prompt"),
+        ("Shift+Tab", "Change approval mode"),
+    ] {
+        rows.push(Line::from(vec![
+            Span::styled(format!("     {key:<13}"), accent),
+            Span::raw(action),
+        ]));
     }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Describe what you want qin to do.",
-            Style::default().fg(Color::DarkGray),
-        )));
+    let x = area.x + (area.width - width) / 2;
+    let y = area.y + area.height.saturating_sub(rows.len() as u16) / 3;
+    frame.render_widget(
+        Paragraph::new(rows),
+        Rect::new(x, y, width, area.bottom() - y),
+    );
+}
+
+fn conversation_lines(entry: &Entry) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let (label, style) = match entry.kind {
+        EntryKind::User => (
+            "you ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        EntryKind::Assistant => (
+            "qin ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        EntryKind::Activity => ("  · ", Style::default().fg(Color::DarkGray)),
+    };
+    let mut code = false;
+    for (index, part) in entry.text.split('\n').enumerate() {
+        let prefix = if index == 0 {
+            Span::styled(label, style)
+        } else {
+            Span::raw("    ")
+        };
+        let content = if entry.kind != EntryKind::Assistant {
+            Span::raw(part.to_owned())
+        } else if part.trim_start().starts_with("```") {
+            code = !code;
+            Span::styled(part.to_owned(), Style::default().fg(Color::DarkGray))
+        } else if code {
+            Span::styled(part.to_owned(), Style::default().fg(Color::LightYellow))
+        } else if let Some(heading) = crate::markdown::parse_heading(part) {
+            Span::styled(heading.to_owned(), Style::default().fg(Color::Cyan).bold())
+        } else {
+            Span::raw(part.to_owned())
+        };
+        lines.push(Line::from(vec![prefix, content]));
+    }
+    if entry.kind != EntryKind::Activity {
+        lines.push(Line::raw(""));
     }
     lines
 }
@@ -1215,83 +1525,94 @@ fn wrapped_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
     output
 }
 
-fn input_layout(text: &str, width: u16) -> (Vec<Line<'static>>, u16) {
+fn input_layout(text: &str, cursor: usize, width: u16) -> (Vec<Line<'static>>, usize, u16) {
     let width = width.max(1) as usize;
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut occupied = 0;
-    let mut hard_lines = text.split('\n').peekable();
-    while let Some(line) = hard_lines.next() {
-        for grapheme in Line::raw(line).styled_graphemes(Style::default()) {
-            let symbol = if grapheme.symbol == "\t" {
-                "    "
-            } else {
-                grapheme.symbol
-            };
-            let size = UnicodeWidthStr::width(symbol);
-            if occupied + size > width && occupied > 0 {
-                lines.push(Line::raw(std::mem::take(&mut current)));
-                occupied = 0;
-            }
-            current.push_str(symbol);
-            occupied += size.min(width);
-            if occupied >= width {
-                lines.push(Line::raw(std::mem::take(&mut current)));
-                occupied = 0;
-            }
-        }
-        if !current.is_empty() || line.is_empty() || hard_lines.peek().is_none() {
+    let mut position = None;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        let symbol = if grapheme == "\t" { "    " } else { grapheme };
+        let size = UnicodeWidthStr::width(symbol);
+        let newline = grapheme == "\n";
+        if occupied > 0
+            && (occupied >= width || occupied + size > width)
+            && (!newline || offset == cursor)
+        {
             lines.push(Line::raw(std::mem::take(&mut current)));
+            occupied = 0;
         }
+        if offset == cursor {
+            position = Some((lines.len(), occupied));
+        }
+        if newline {
+            lines.push(Line::raw(std::mem::take(&mut current)));
+            occupied = 0;
+        } else {
+            current.push_str(symbol);
+            occupied += size;
+        }
+    }
+    if occupied >= width {
+        lines.push(Line::raw(std::mem::take(&mut current)));
         occupied = 0;
     }
-    // The final row's cell width is the cursor position.
-    let column = lines.last().map_or(0, |line| line.width()).min(width - 1) as u16;
-    (lines, column)
+    let (row, column) = position.unwrap_or((lines.len(), occupied));
+    lines.push(Line::raw(current));
+    (lines, row, column as u16)
 }
 
-fn draw_approval(frame: &mut ratatui::Frame<'_>, approval: &PendingApproval, area: Rect) {
-    let modal = centered_rect(72, 38, area);
+fn draw_approval(
+    frame: &mut ratatui::Frame<'_>,
+    app: &App,
+    approval: &PendingApproval,
+    modal: Rect,
+) {
     frame.render_widget(Clear, modal);
-    let mut text = vec![Line::raw(approval.message.clone()), Line::raw("")];
-    text.push(Line::from(vec![
+    let block = Block::bordered()
+        .title(" Approval required ")
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(modal);
+    let mut buttons = vec![Line::from(vec![
         Span::styled(
-            "[y] ",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+            "[n/Enter] Deny    ",
+            Style::default().fg(Color::Green).bold(),
         ),
-        Span::raw("Allow once"),
-    ]));
+        Span::styled("[y] Allow once", Style::default().fg(Color::Yellow)),
+    ])];
     if approval.allow_all {
-        text.push(Line::from(vec![
-            Span::styled(
-                "[a] ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Allow ordinary shell commands for this task"),
-        ]));
+        buttons.push(Line::styled(
+            "[a] Allow ordinary shell commands for this task",
+            Style::default().fg(Color::Yellow),
+        ));
     }
-    text.push(Line::from(vec![
-        Span::styled(
-            "[n] ",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Deny"),
-    ]));
-    frame.render_widget(
-        Paragraph::new(text)
-            .block(
-                Block::default()
-                    .title(" Approval required ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Yellow)),
-            )
-            .wrap(Wrap { trim: true }),
-        modal,
+    let buttons = wrapped_lines(buttons, inner.width);
+    let height = (inner.height as usize)
+        .saturating_sub(buttons.len() + 1)
+        .max(1);
+    let lines = wrapped_lines(
+        approval
+            .message
+            .split('\n')
+            .map(|s| Line::raw(s.to_owned()))
+            .collect(),
+        inner.width,
     );
+    let pages = lines.len().div_ceil(height).max(1);
+    app.last_approval_page.set(pages - 1);
+    let page = app.approval_page.min(pages - 1);
+    let mut rows: Vec<_> = lines.into_iter().skip(page * height).take(height).collect();
+    rows.resize(height, Line::raw(""));
+    rows.push(if pages > 1 {
+        Line::styled(
+            format!("{}/{}  ↑↓ review", page + 1, pages),
+            Style::default().fg(Color::Cyan),
+        )
+    } else {
+        Line::raw("")
+    });
+    rows.extend(buttons);
+    frame.render_widget(Paragraph::new(rows).block(block), modal);
 }
 
 fn draw_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -1392,8 +1713,27 @@ fn info_line(app: &App, width: u16) -> Line<'static> {
     let fixed = approval.width() + context.width() + usage.width() + 4 * " · ".width();
     let available = usize::from(width).saturating_sub(fixed);
     let model_name = app.model_name.replace(['\n', '\r', '\t'], " ");
-    let status_text = app.status.replace(['\n', '\r', '\t'], " ");
-    let status_width = status_text.width().min(available / 3);
+    let status_text = if let Some(started) = app.started {
+        format!("{}s {}", started.elapsed().as_secs(), app.status)
+    } else {
+        app.status.clone()
+    };
+    let status_text = status_text.replace(['\n', '\r', '\t'], " ");
+    if available < 14 {
+        let status = ellipsize(
+            &status_text,
+            usize::from(width).saturating_sub(approval.width() + 3),
+        );
+        return Line::from(vec![
+            Span::styled(
+                approval,
+                Style::default().fg(approval_color(app.approval_mode)),
+            ),
+            Span::raw(" · "),
+            Span::raw(status),
+        ]);
+    }
+    let status_width = status_text.width().min(available / 2);
     let model = ellipsize(&model_name, available.saturating_sub(status_width));
     let status = ellipsize(&status_text, available.saturating_sub(model.width()));
     let divider = || Span::styled(" · ", Style::default().fg(Color::DarkGray));
@@ -1440,15 +1780,6 @@ fn ellipsize(text: &str, width: usize) -> String {
     }
     result.push('…');
     result
-}
-
-fn remove_previous_word(input: &mut String) {
-    while input.ends_with(char::is_whitespace) {
-        input.pop();
-    }
-    while input.ends_with(|character: char| !character.is_whitespace()) {
-        input.pop();
-    }
 }
 
 struct ScreenGuard {
@@ -1528,6 +1859,107 @@ mod tests {
             approval_reply: None,
             terminal_ack: None,
         }
+    }
+
+    #[test]
+    fn palette_completes_commands_and_keeps_paths_as_text() {
+        let mut app = app();
+        let (tx, _rx) = mpsc::channel();
+        app.handle_paste("/".into());
+        app.handle_key(KeyCode::Down.into(), &tx);
+        app.handle_key(KeyCode::Tab.into(), &tx);
+        assert_eq!(app.input, "/status");
+        app.handle_key(KeyCode::Enter.into(), &tx);
+        assert!(app.entries[0].text.contains("Session"));
+        app.handle_paste("/etc/hosts".into());
+        assert!(app.choices().is_empty());
+        app.handle_key(KeyCode::Left.into(), &tx);
+        assert_eq!(app.input_cursor, "/etc/host".len());
+    }
+
+    #[test]
+    fn history_search_and_navigation_preserve_draft_and_cursor() {
+        let mut app = app();
+        let (tx, _rx) = mpsc::channel();
+        app.input_history = vec!["Test tests".into(), "check disk".into()];
+        app.handle_paste("你好".into());
+        app.handle_key(KeyCode::Left.into(), &tx);
+        app.handle_key(KeyCode::Up.into(), &tx);
+        assert_eq!(app.input, "check disk");
+        app.handle_key(KeyCode::Down.into(), &tx);
+        assert_eq!(app.input, "你好");
+        assert_eq!(app.input_cursor, "你".len());
+        let search = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        app.handle_key(search, &tx);
+        app.handle_paste("TEST".into());
+        assert_eq!(app.choices(), vec!["Test tests"]);
+        app.handle_key(KeyCode::Esc.into(), &tx);
+        assert_eq!(app.input, "你好");
+        app.handle_key(search, &tx);
+        app.handle_key(KeyCode::Enter.into(), &tx);
+        assert_eq!(app.input, "check disk");
+        assert!(!app.busy);
+        app.handle_event(
+            ui_event("session_changed", "next"),
+            &mut ScreenGuard { active: false },
+        )
+        .unwrap();
+        assert!(app.input_history.is_empty());
+        assert_eq!(app.draft, (String::new(), 0));
+    }
+
+    #[test]
+    fn approval_pages_keep_choices_visible_and_ignore_edit_shortcuts() {
+        let mut app = app();
+        let (tx, _rx) = mpsc::channel();
+        let (reply, answers) = mpsc::sync_channel(1);
+        app.pending_approval = Some(PendingApproval {
+            message: format!("{}last line", "command\n".repeat(20)),
+            allow_all: true,
+            reply,
+        });
+        app.handle_paste("y".into());
+        assert!(app.input.is_empty());
+        for c in ['a', 'y', 'n'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL), &tx);
+        }
+        assert!(answers.try_recv().is_err());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        assert!(app.last_approval_page.get() > 0);
+        for _ in 0..10 {
+            app.handle_key(KeyCode::PageDown.into(), &tx);
+        }
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("last line") && text.contains("Allow once") && text.contains("Deny"));
+        app.handle_key(KeyCode::Enter.into(), &tx);
+        assert_eq!(answers.try_recv().unwrap(), "n");
+    }
+
+    #[test]
+    fn multiline_navigation_and_paste_handle_terminal_line_endings() {
+        let mut app = app();
+        let (tx, _rx) = mpsc::channel();
+        app.handle_paste("一二\r\nab\rc".into());
+        assert_eq!(app.input, "一二\nab\nc");
+        app.handle_key(KeyCode::Up.into(), &tx);
+        app.handle_key(KeyCode::Up.into(), &tx);
+        assert_eq!(app.input_cursor, "一".len());
+        app.handle_key(KeyCode::End.into(), &tx);
+        app.handle_key(KeyCode::Down.into(), &tx);
+        app.handle_key(KeyCode::Home.into(), &tx);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert_eq!(app.input, "一二\n\nc");
     }
 
     #[test]
@@ -1716,7 +2148,7 @@ mod tests {
         let (sender, _receiver) = mpsc::channel();
         for index in 0..105 {
             app.busy = false;
-            app.input = format!("prompt {index}");
+            app.set_input(format!("prompt {index}"));
             app.submit(&sender);
         }
         assert_eq!(app.input_history.len(), 100);
@@ -1747,7 +2179,7 @@ mod tests {
     fn absolute_path_prompts_are_sent_and_displayed_with_secrets_masked() {
         let mut app = app();
         let (sender, receiver) = mpsc::channel();
-        app.input = "/tmp/config token=secret".into();
+        app.set_input("/tmp/config token=secret".into());
         app.submit(&sender);
         match receiver.try_recv().unwrap() {
             WorkerRequest::Prompt { prompt, .. } => assert!(prompt.contains("secret")),
@@ -1767,17 +2199,66 @@ mod tests {
     }
 
     #[test]
+    fn arrows_and_edits_respect_grapheme_boundaries() {
+        let mut app = app();
+        let (requests, _) = mpsc::channel();
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &requests)
+        };
+        app.handle_paste("你👩‍💻e\u{301}好".into());
+        press(&mut app, KeyCode::Right);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Left);
+        }
+        assert_eq!(app.input_cursor, "你".len());
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Delete);
+        press(&mut app, KeyCode::Char('真'));
+        app.handle_paste("的".into());
+        assert_eq!(app.input, "你真的好");
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &requests,
+        );
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.input_cursor, 0);
+        assert_eq!(app.input, "好");
+    }
+
+    #[test]
+    fn cursor_follows_wrapped_and_scrolled_text() {
+        let (_, row, col) = input_layout("abc你好", 3, 4);
+        assert_eq!((row, col), (1, 0));
+        let (_, row, col) = input_layout("abc你好", "abc你".len(), 4);
+        assert_eq!((row, col), (1, 2));
+        let mut app = app();
+        let (requests, _) = mpsc::channel();
+        app.handle_paste("你\n".repeat(8));
+        for _ in 0..15 {
+            app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &requests);
+        }
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(4, 14)
+        );
+        assert_eq!(terminal.backend().buffer()[(2, 14)].symbol(), "你");
+    }
+
+    #[test]
     fn input_cursor_accounts_for_wrapping_chinese_and_trailing_newlines() {
-        let (lines, column) = input_layout("你好世界a", 6);
+        let (lines, _, column) = input_layout("你好世界a", "你好世界a".len(), 6);
         assert_eq!(lines.len(), 2);
         assert_eq!(column, 3);
-        let (lines, column) = input_layout("abcdef\n", 6);
+        let (lines, _, column) = input_layout("abcdef\n", "abcdef\n".len(), 6);
         assert_eq!(lines.len(), 2);
         assert_eq!(column, 0);
-        let (lines, column) = input_layout("abcdef", 6);
+        let (lines, _, column) = input_layout("abcdef", "abcdef".len(), 6);
         assert_eq!(lines.len(), 2);
         assert_eq!(column, 0);
-        let (lines, column) = input_layout("a\n\n", 6);
+        let (lines, _, column) = input_layout("a\n\n", "a\n\n".len(), 6);
         assert_eq!(lines.len(), 3);
         assert_eq!(column, 0);
     }
@@ -1786,7 +2267,7 @@ mod tests {
     fn small_terminal_and_input_footer_render_without_panics() {
         use ratatui::backend::TestBackend;
         let mut app = app();
-        app.input = "你好\n".into();
+        app.set_input("你好\n".into());
         app.context_tokens = Some(2_000);
         for (width, height) in [(1, 1), (12, 8), (100, 30)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1908,7 +2389,7 @@ mod tests {
             Position::new(2, 20)
         );
 
-        app.input = "你好".into();
+        app.set_input("你好".into());
         app.handle_key(
             KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
             &requests,
@@ -1937,10 +2418,12 @@ mod tests {
             Position::new(2, 20)
         );
 
-        app.input = (0..12)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        app.set_input(
+            (0..12)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer();
         // Seven visible content rows keep the final row/cursor in view.
