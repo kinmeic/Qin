@@ -12,7 +12,7 @@ permissions:
 jobs:
   linux:
     name: ${{ matrix.asset }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       id-token: write
@@ -22,8 +22,10 @@ jobs:
       matrix:
         include:
           - asset: linux-x86_64
+            runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
           - asset: linux-arm64
+            runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,13 +33,18 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.14.1
-      - name: Install cargo-zigbuild
-        run: cargo install cargo-zigbuild --version 0.23.0 --locked
-      - name: Build static binary
-        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+      - name: Build native static binary
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+          # Use the native GCC driver for Rust's AArch64 CPU erratum flags.
+          target_env=${RUST_TARGET//-/_}
+          export "CC_${target_env}=musl-gcc"
+          export "CARGO_TARGET_${target_env^^}_LINKER=musl-gcc"
+          cargo build --release --locked --target "$RUST_TARGET"
+          "target/$RUST_TARGET/release/qin" --version
       - name: Verify static executable
         run: |
           file target/${{ matrix.target }}/release/qin

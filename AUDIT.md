@@ -1,6 +1,6 @@
 # Code audit
 
-## 0.7.0 review
+## 0.7.1 review
 
 This review focused on TUI input and rendering, session transitions, terminal handoff and approval handling. It also covered dependency advisories and spot checks of model response limits, tool approval paths and update verification.
 

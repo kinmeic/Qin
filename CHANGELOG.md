@@ -2,13 +2,14 @@
 
 All notable changes to `qin` are documented here.
 
-## 0.7.0
+## 0.7.1
 
 - Edit prompts anywhere with arrow keys, Home/End, Delete and line shortcuts. Chinese text, emoji, combined characters and multiline pastes keep their cursor positions.
 - Browse local commands with `/`, inspect the session with `/status`, and search recent prompts with Ctrl+R. Browsing history and returning to the draft restores its cursor.
 - Show a workspace welcome screen, contextual shortcuts, elapsed time and styled answer headings and code blocks. Limit transcript wrapping to the visible tail and redraw on changes.
 - Review commands in a paged approval panel with fixed choices. Ignore editing shortcuts and pasted text during approval. Reset prompt history on a new session.
 - Update serde_json to 1.0.157 and replace withdrawn serde and pin-project-lite versions.
+- Build Linux releases on native x86_64 and ARM64 runners with musl GCC. Run each binary before packaging and verify static linkage.
 
 ## 0.6.12
 
